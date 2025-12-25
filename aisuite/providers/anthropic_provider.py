@@ -113,15 +113,21 @@ class AnthropicMessageConverter:
         return {"role": self.ROLE_ASSISTANT, "content": message_content}
 
     def _extract_system_message(self, messages):
-        """Extract system message if present, otherwise return empty list."""
-        # TODO: This is a temporary solution to extract the system message.
-        # User can pass multiple system messages, which can mingled with other messages.
-        # This needs to be fixed to handle this case.
-        if messages and messages[0]["role"] == "system":
-            system_message = messages[0]["content"]
-            messages.pop(0)
-            return system_message
-        return []
+        """Extract system message(s) from any position in messages list.
+
+        Returns concatenated system messages as a string, or empty list if none found.
+        """
+        # Extract system messages and filter them out
+        system_messages = [msg["content"] for msg in messages if msg.get("role") == "system"]
+
+        if not system_messages:
+            return []
+
+        # Remove system messages from original list (in-place)
+        messages[:] = [msg for msg in messages if msg.get("role") != "system"]
+
+        # Concatenate multiple system messages
+        return " ".join(system_messages)
 
     def _get_finish_reason(self, response):
         """Get the normalized finish reason."""
