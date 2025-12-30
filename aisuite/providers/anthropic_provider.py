@@ -32,6 +32,12 @@ class AnthropicMessageConverter:
         "tool_use": "tool_calls",
     }
 
+    def __init__(self, config=None):
+        """Initialize converter, detecting Azure AI Foundry from config."""
+        config = config or {}
+        base_url = config.get('base_url', '')
+        self.use_azure_ai_foundry_format = 'azure.com' in base_url
+
     def convert_request(self, messages):
         """Convert framework messages to Anthropic format."""
         system_message = self._extract_system_message(messages)
@@ -113,15 +119,23 @@ class AnthropicMessageConverter:
         return {"role": self.ROLE_ASSISTANT, "content": message_content}
 
     def _extract_system_message(self, messages):
-        """Extract system message if present, otherwise return empty list."""
-        # TODO: This is a temporary solution to extract the system message.
-        # User can pass multiple system messages, which can mingled with other messages.
-        # This needs to be fixed to handle this case.
-        if messages and messages[0]["role"] == "system":
-            system_message = messages[0]["content"]
-            messages.pop(0)
-            return system_message
-        return []
+        """Extract system message(s) from any position in messages list.
+
+        Returns concatenated system messages as a string, or empty list if none found.
+        Both native Anthropic and Azure AI Foundry accept string format.
+        """
+        # Extract system messages and filter them out
+        system_messages = [msg["content"] for msg in messages if msg.get("role") == "system"]
+
+        if not system_messages:
+            return []
+
+        # Remove system messages from original list (in-place)
+        messages[:] = [msg for msg in messages if msg.get("role") != "system"]
+
+        # Concatenate multiple system messages into a single string
+        # Both native Anthropic and Azure AI Foundry accept this format
+        return " ".join(system_messages)
 
     def _get_finish_reason(self, response):
         """Get the normalized finish reason."""
@@ -193,7 +207,7 @@ class AnthropicMessageConverter:
         return None
 
     def convert_tool_spec(self, openai_tools):
-        """Convert OpenAI tool specification to Anthropic format."""
+        """Convert OpenAI tool specification to Anthropic/Azure AI Foundry format."""
         anthropic_tools = []
 
         for tool in openai_tools:
@@ -201,15 +215,30 @@ class AnthropicMessageConverter:
                 continue
 
             function = tool["function"]
-            anthropic_tool = {
-                "name": function["name"],
-                "description": function["description"],
-                "input_schema": {
-                    "type": "object",
-                    "properties": function["parameters"]["properties"],
-                    "required": function["parameters"].get("required", []),
-                },
-            }
+
+            if self.use_azure_ai_foundry_format:
+                # Azure AI Foundry requires "type": "custom" for user-defined tools
+                anthropic_tool = {
+                    "type": "custom",
+                    "name": function["name"],
+                    "description": function["description"],
+                    "input_schema": {
+                        "type": "object",
+                        "properties": function["parameters"]["properties"],
+                        "required": function["parameters"].get("required", []),
+                    },
+                }
+            else:
+                # Native Anthropic format (no type field)
+                anthropic_tool = {
+                    "name": function["name"],
+                    "description": function["description"],
+                    "input_schema": {
+                        "type": "object",
+                        "properties": function["parameters"]["properties"],
+                        "required": function["parameters"].get("required", []),
+                    },
+                }
             anthropic_tools.append(anthropic_tool)
 
         return anthropic_tools
@@ -219,7 +248,7 @@ class AnthropicProvider(Provider):
     def __init__(self, **config):
         """Initialize the Anthropic provider with the given configuration."""
         self.client = anthropic.Anthropic(**config)
-        self.converter = AnthropicMessageConverter()
+        self.converter = AnthropicMessageConverter(config)
 
     def chat_completions_create(self, model, messages, **kwargs):
         """Create a chat completion using the Anthropic API."""

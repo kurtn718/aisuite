@@ -145,7 +145,8 @@ class Completions:
         """
         if not MCP_AVAILABLE:
             # If MCP not installed, check if user is trying to use it
-            if any(is_mcp_config(tool) for tool in tools if isinstance(tool, dict)):
+            # Check for MCP config pattern without using is_mcp_config
+            if any(isinstance(tool, dict) and tool.get("type") == "mcp" for tool in tools):
                 raise ImportError(
                     "MCP tools require the 'mcp' package. "
                     "Install it with: pip install 'aisuite[mcp]' or pip install mcp"
@@ -351,8 +352,11 @@ class Completions:
                 )
 
             # Default behavior without tool execution
+            # Add tools back to kwargs if they were provided (they were popped earlier)
             if tools is not None:
                 kwargs["tools"] = tools
+
+            # Delegate the chat completion to the correct provider's implementation
             response = provider.chat_completions_create(model_name, messages, **kwargs)
             return self._extract_thinking_content(response)
 
