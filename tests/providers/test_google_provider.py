@@ -13,7 +13,7 @@ from aisuite.framework.message import (
     TranscriptionOptions,
     StreamingTranscriptionChunk,
 )
-from vertexai.generative_models import Content, Part
+from google.genai import types
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +53,7 @@ def test_missing_env_vars():
     with patch.dict("os.environ", {}, clear=True):
         with pytest.raises(EnvironmentError) as exc_info:
             GoogleProvider()
-        assert "Missing one or more required Google environment variables" in str(
+        assert "Missing required Google environment variables" in str(
             exc_info.value
         )
 
@@ -68,22 +68,32 @@ def test_vertex_interface():
         selected_model = "our-favorite-model"
         response_text_content = "mocked-text-response-from-model"
 
-        interface = GoogleProvider()
+        # Create proper mock structure
+        mock_part = MagicMock()
+        mock_part.text = response_text_content
+        mock_part.function_call = None  # No function call
+
+        mock_content = MagicMock()
+        mock_content.parts = [mock_part]
+
+        mock_candidate = MagicMock()
+        mock_candidate.content = mock_content
+
         mock_response = MagicMock()
-        mock_response.candidates = [MagicMock()]
-        mock_response.candidates[0].content.parts = [MagicMock()]
-        mock_response.candidates[0].content.parts[0].text = response_text_content
-        # Ensure function_call attribute doesn't exist
-        del mock_response.candidates[0].content.parts[0].function_call
+        mock_response.candidates = [mock_candidate]
 
         with patch(
-            "aisuite.providers.google_provider.GenerativeModel"
-        ) as mock_generative_model:
-            mock_model = MagicMock()
-            mock_generative_model.return_value = mock_model
-            mock_chat = MagicMock()
-            mock_model.start_chat.return_value = mock_chat
-            mock_chat.send_message.return_value = mock_response
+            "aisuite.providers.google_provider.genai.Client"
+        ) as mock_client_class:
+            # Mock the Client instance
+            mock_client = MagicMock()
+            mock_client_class.return_value = mock_client
+
+            # Mock the single-turn API (models.generate_content)
+            mock_client.models.generate_content.return_value = mock_response
+
+            # Create provider AFTER mocking
+            interface = GoogleProvider()
 
             response = interface.chat_completions_create(
                 messages=message_history,
@@ -101,26 +111,36 @@ def test_vertex_interface():
         message_history = [{"role": "user", "content": user_greeting}]
         selected_model = "our-favorite-model"
 
-        interface = GoogleProvider()
-        mock_response = MagicMock()
-        mock_response.candidates = [MagicMock()]
-        mock_response.candidates[0].content.parts = [MagicMock()]
-
-        # Mock the function call response
+        # Create proper mock structure for function call
         function_call_mock = MagicMock()
         function_call_mock.name = "get_weather"
         function_call_mock.args = {"location": "San Francisco"}
-        mock_response.candidates[0].content.parts[0].function_call = function_call_mock
-        mock_response.candidates[0].content.parts[0].text = None
+
+        mock_part = MagicMock()
+        mock_part.function_call = function_call_mock
+        mock_part.text = None
+
+        mock_content = MagicMock()
+        mock_content.parts = [mock_part]
+
+        mock_candidate = MagicMock()
+        mock_candidate.content = mock_content
+
+        mock_response = MagicMock()
+        mock_response.candidates = [mock_candidate]
 
         with patch(
-            "aisuite.providers.google_provider.GenerativeModel"
-        ) as mock_generative_model:
-            mock_model = MagicMock()
-            mock_generative_model.return_value = mock_model
-            mock_chat = MagicMock()
-            mock_model.start_chat.return_value = mock_chat
-            mock_chat.send_message.return_value = mock_response
+            "aisuite.providers.google_provider.genai.Client"
+        ) as mock_client_class:
+            # Mock the Client instance
+            mock_client = MagicMock()
+            mock_client_class.return_value = mock_client
+
+            # Mock the single-turn API (models.generate_content)
+            mock_client.models.generate_content.return_value = mock_response
+
+            # Create provider AFTER mocking
+            interface = GoogleProvider()
 
             response = interface.chat_completions_create(
                 messages=message_history,
@@ -154,10 +174,10 @@ def test_convert_openai_to_vertex_ai():
 
     # Verify the conversion result
     assert len(result) == 1
-    assert isinstance(result[0], Content)
+    assert isinstance(result[0], types.Content)
     assert result[0].role == "user"
     assert len(result[0].parts) == 1
-    assert isinstance(result[0].parts[0], Part)
+    assert isinstance(result[0].parts[0], types.Part)
     assert result[0].parts[0].text == "Hello!"
 
 

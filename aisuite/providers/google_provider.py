@@ -1,19 +1,12 @@
-"""The interface to Google's Vertex AI."""
+"""The interface to Google's Gemini API via google-genai SDK."""
 
 import os
 import json
+import pprint
 from typing import List, Dict, Any, Optional, Union, BinaryIO, AsyncGenerator
 
-import vertexai
-from vertexai.generative_models import (
-    GenerativeModel,
-    GenerationConfig,
-    Content,
-    Part,
-    Tool,
-    FunctionDeclaration,
-)
-import pprint
+from google import genai
+from google.genai import types
 
 from aisuite.framework import ChatCompletionResponse, Message
 from aisuite.framework.message import (
@@ -36,73 +29,85 @@ ENABLE_DEBUG_MESSAGES = False
 
 class GoogleMessageConverter:
     @staticmethod
-    def convert_user_role_message(message: Dict[str, Any]) -> Content:
-        """Convert user or system messages to Google Vertex AI format."""
-        parts = [Part.from_text(message["content"])]
-        return Content(role="user", parts=parts)
+    def convert_user_role_message(message: Dict[str, Any]) -> types.Content:
+        """Convert user or system messages to Google GenAI format."""
+        parts = [types.Part.from_text(text=message["content"])]
+        return types.Content(role="user", parts=parts)
 
     @staticmethod
-    def convert_assistant_role_message(message: Dict[str, Any]) -> Content:
-        """Convert assistant messages to Google Vertex AI format."""
+    def convert_assistant_role_message(message: Dict[str, Any]) -> types.Content:
+        """Convert assistant messages to Google GenAI format."""
+        # If we have the original Content from Gemini (with thought_signature),
+        # use it directly instead of reconstructing. This preserves the thought_signature
+        # required for multi-turn tool calling with Gemini 3.
+        if "_gemini_original_content" in message:
+            if ENABLE_DEBUG_MESSAGES:
+                print("\n=== Using preserved Gemini content (with thought_signature) ===")
+            return message["_gemini_original_content"]
+
+        parts = []
+
         if "tool_calls" in message and message["tool_calls"]:
-            # Handle function calls
-            tool_call = message["tool_calls"][
-                0
-            ]  # Assuming single function call for now
-            function_call = tool_call["function"]
+            thought_part = message.get("_gemini_thought")
 
-            # Create a Part from the function call
-            parts = [
-                Part.from_dict(
-                    {
-                        "function_call": {
-                            "name": function_call["name"],
-                            # "arguments": json.loads(function_call["arguments"])
-                        }
-                    }
+            if thought_part:
+                parts.append(thought_part)
+
+            for tool_call in message["tool_calls"]:
+                function_call = tool_call["function"]
+                func_call_args = json.loads(function_call["arguments"])
+                func_call = types.FunctionCall(
+                    name=function_call["name"], args=func_call_args
                 )
-            ]
-            # return Content(role="function", parts=parts)
-        else:
-            # Handle regular text messages
-            parts = [Part.from_text(message["content"])]
-            # return Content(role="model", parts=parts)
 
-        return Content(role="model", parts=parts)
+                part = types.Part(function_call=func_call)
+                parts.append(part)
+        else:
+            parts = [types.Part.from_text(text=message["content"])]
+
+        return types.Content(role="model", parts=parts)
 
     @staticmethod
-    def convert_tool_role_message(message: Dict[str, Any]) -> Part:
-        """Convert tool messages to Google Vertex AI format."""
+    def convert_tool_role_message(message: Dict[str, Any]) -> types.Content:
+        """Convert tool messages to Google GenAI format.
+
+        Returns a Content object with role='tool' containing the function_response Part.
+        Per Google docs: tool results use role="tool", not role="user"
+        """
         if "content" not in message:
             raise ValueError("Tool result message must have a content field")
 
         try:
             content_json = json.loads(message["content"])
-            part = Part.from_function_response(
+            part = types.Part.from_function_response(
                 name=message["name"], response=content_json
             )
-            # TODO: Return Content instead of Part. But returning Content is not working.
-            return part
+            # Note: Some SDK versions require role="user" for tool results
+            # even though docs show role="tool"
+            return types.Content(role="user", parts=[part])
         except json.JSONDecodeError:
             raise ValueError("Tool result message must be valid JSON")
 
     @staticmethod
-    def convert_request(messages: List[Dict[str, Any]]) -> List[Content]:
-        """Convert messages to Google Vertex AI format."""
+    def convert_request(messages: List[Dict[str, Any]]) -> List[types.Content]:
+        """Convert messages to Google GenAI format."""
         # Convert all messages to dicts if they're Message objects
         messages = [
             message.model_dump() if hasattr(message, "model_dump") else message
             for message in messages
         ]
 
+        if ENABLE_DEBUG_MESSAGES:
+            print("\n=== Converting request messages ===")
+            print("Input messages:")
+            pprint.pprint(messages)
+
         formatted_messages = []
         for message in messages:
             if message["role"] == "tool":
-                vertex_message = GoogleMessageConverter.convert_tool_role_message(
-                    message
+                formatted_messages.append(
+                    GoogleMessageConverter.convert_tool_role_message(message)
                 )
-                if vertex_message:
-                    formatted_messages.append(vertex_message)
             elif message["role"] == "assistant":
                 formatted_messages.append(
                     GoogleMessageConverter.convert_assistant_role_message(message)
@@ -112,6 +117,10 @@ class GoogleMessageConverter:
                     GoogleMessageConverter.convert_user_role_message(message)
                 )
 
+        if ENABLE_DEBUG_MESSAGES:
+            print("Formatted messages for Google:")
+            pprint.pprint(formatted_messages)
+
         return formatted_messages
 
     @staticmethod
@@ -120,7 +129,8 @@ class GoogleMessageConverter:
         openai_response = ChatCompletionResponse()
 
         if ENABLE_DEBUG_MESSAGES:
-            print("Dumping the response")
+            print("\n=== Converting response from Google ===")
+            print("Raw response:")
             pprint.pprint(response)
 
         # TODO: We need to go through each part, because function call may not be the first part.
@@ -149,26 +159,56 @@ class GoogleMessageConverter:
         #   }
         #   finish_reason: STOP
 
-        # Check if the response contains function calls
-        # Note: Just checking if the function_call attribute exists is not enough,
-        #       it is important to check if the function_call is not None.
-        if (
-            hasattr(response.candidates[0].content.parts[0], "function_call")
-            and response.candidates[0].content.parts[0].function_call
-        ):
-            function_call = response.candidates[0].content.parts[0].function_call
+        if not response.candidates or len(response.candidates) == 0:
+            raise ValueError("Response has no candidates")
 
-            # args is a MapComposite.
-            # Convert the MapComposite to a dictionary
-            args_dict = {}
-            # Another way to try is: args_dict = dict(function_call.args)
-            for key, value in function_call.args.items():
-                args_dict[key] = value
+        candidate = response.candidates[0]
+
+        if not candidate.content or not candidate.content.parts:
+            finish_reason = getattr(candidate, "finish_reason", "UNKNOWN")
+            blocked = getattr(candidate, "blocked", False)
+            error_msg = f"Response candidate has no content or parts. finish_reason={finish_reason}, blocked={blocked}"
+
+            if hasattr(candidate, "safety_ratings"):
+                error_msg += f", safety_ratings={candidate.safety_ratings}"
+
+            raise ValueError(error_msg)
+
+        if len(candidate.content.parts) == 0:
+            raise ValueError("Response has no content parts")
+
+        # Gemini 3 with thinking enabled returns multiple parts:
+        # - Part 0: thought=True with reasoning text
+        # - Part 1: function_call with tool invocation
+        # Iterate through all parts to find both.
+        function_call_part = None
+        thought_part = None
+
+        for part in response.candidates[0].content.parts:
+            if hasattr(part, "function_call") and part.function_call:
+                function_call_part = part
+            if hasattr(part, "thought") and part.thought:
+                thought_part = part
+
+        if function_call_part:
+            function_call = function_call_part.function_call
+            args_dict = (
+                dict(function_call.args)
+                if hasattr(function_call.args, "items")
+                else function_call.args
+            )
+            thought = thought_part if thought_part else None
+
             if ENABLE_DEBUG_MESSAGES:
-                print("Dumping the args_dict")
+                print("\n=== Processing function call ===")
+                print(f"Function name: {function_call.name}")
+                print("Function arguments:")
                 pprint.pprint(args_dict)
+                if thought:
+                    print("Thought process:")
+                    pprint.pprint(thought)
 
-            openai_response.choices[0].message = {
+            message_dict = {
                 "role": "assistant",
                 "content": None,
                 "tool_calls": [
@@ -183,12 +223,26 @@ class GoogleMessageConverter:
                 ],
                 "refusal": None,
             }
-            openai_response.choices[0].message = Message(
-                **openai_response.choices[0].message
-            )
+
+            # Preserve the original Content object from Gemini.
+            # This includes the thought_signature required for multi-turn tool calling.
+            # See: https://cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures
+            message_dict["_gemini_original_content"] = response.candidates[0].content
+
+            if thought:
+                message_dict["_gemini_thought"] = thought
+
+            openai_response.choices[0].message = Message(**message_dict)
+
+            # Restore as attributes (Pydantic strips custom fields)
+            openai_response.choices[
+                0
+            ].message._gemini_original_content = response.candidates[0].content
+            if thought:
+                openai_response.choices[0].message._gemini_thought = thought
+
             openai_response.choices[0].finish_reason = "tool_calls"
         else:
-            # Handle regular text response
             openai_response.choices[0].message.content = (
                 response.candidates[0].content.parts[0].text
             )
@@ -198,26 +252,39 @@ class GoogleMessageConverter:
 
 
 class GoogleProvider(Provider):
-    """Implements the ProviderInterface for interacting with Google's Vertex AI."""
+    """Implements the ProviderInterface for interacting with Google's Gemini API."""
 
     def __init__(self, **config):
-        """Set up the Google AI client with a project ID."""
+        """Set up the Google GenAI client.
+
+        Supports two authentication modes:
+        1. API Key (AI Studio): GOOGLE_API_KEY or GEMINI_API_KEY
+        2. Vertex AI: GOOGLE_PROJECT_ID + GOOGLE_REGION
+        """
         super().__init__()
 
-        self.project_id = config.get("project_id") or os.getenv("GOOGLE_PROJECT_ID")
-        self.location = config.get("region") or os.getenv("GOOGLE_REGION")
-        self.app_creds_path = config.get("application_credentials") or os.getenv(
-            "GOOGLE_APPLICATION_CREDENTIALS"
+        api_key = (
+            config.get("api_key")
+            or os.getenv("GEMINI_API_KEY")
+            or os.getenv("GOOGLE_API_KEY")
         )
 
-        if not self.project_id or not self.location or not self.app_creds_path:
-            raise EnvironmentError(
-                "Missing one or more required Google environment variables: "
-                "GOOGLE_PROJECT_ID, GOOGLE_REGION, GOOGLE_APPLICATION_CREDENTIALS. "
-                "Please refer to the setup guide: /guides/google.md."
-            )
+        if api_key:
+            self.client = genai.Client(api_key=api_key)
+        else:
+            self.project_id = config.get("project_id") or os.getenv("GOOGLE_PROJECT_ID")
+            self.location = config.get("region") or os.getenv("GOOGLE_REGION")
 
-        vertexai.init(project=self.project_id, location=self.location)
+            if not self.project_id or not self.location:
+                raise EnvironmentError(
+                    "Missing required Google environment variables: "
+                    "Either GOOGLE_API_KEY/GEMINI_API_KEY or GOOGLE_PROJECT_ID + GOOGLE_REGION. "
+                    "Please refer to the setup guide: /guides/google.md."
+                )
+
+            self.client = genai.Client(
+                vertexai=True, project=self.project_id, location=self.location
+            )
 
         self.transformer = GoogleMessageConverter()
 
@@ -228,89 +295,100 @@ class GoogleProvider(Provider):
         self.audio = GoogleAudio(self)
 
     def chat_completions_create(self, model, messages, **kwargs):
-        """Request chat completions from the Google AI API.
+        """Request chat completions from the Google GenAI API.
 
         Args:
         ----
             model (str): Identifies the specific provider/model to use.
             messages (list of dict): A list of message objects in chat history.
-            kwargs (dict): Optional arguments for the Google AI API.
+            kwargs (dict): Optional arguments for the Google GenAI API.
 
         Returns:
         -------
             The ChatCompletionResponse with the completion result.
 
         """
+        if ENABLE_DEBUG_MESSAGES:
+            print("\n=== chat_completions_create called ===")
+            print(f"Model: {model}")
+            print(f"Temperature: {kwargs.get('temperature', DEFAULT_TEMPERATURE)}")
+            print(f"Has tools: {'tools' in kwargs}")
 
-        # Set the temperature if provided, otherwise use the default
         temperature = kwargs.get("temperature", DEFAULT_TEMPERATURE)
-
-        # Convert messages to Vertex AI format
         message_history = self.transformer.convert_request(messages)
 
-        # Handle tools if provided
+        system_instruction = None
+        for msg in messages:
+            if isinstance(msg, dict) and msg.get("role") == "system":
+                system_instruction = msg.get("content")
+                break
+
         tools = None
         if "tools" in kwargs:
-            tools = [
-                Tool(
-                    function_declarations=[
-                        FunctionDeclaration(
-                            name=tool["function"]["name"],
-                            description=tool["function"].get("description", ""),
-                            parameters={
-                                "type": "object",
-                                "properties": {
-                                    param_name: {
-                                        "type": param_info.get("type", "string"),
-                                        "description": param_info.get(
-                                            "description", ""
-                                        ),
-                                        **(
-                                            {"enum": param_info["enum"]}
-                                            if "enum" in param_info
-                                            else {}
-                                        ),
-                                    }
-                                    for param_name, param_info in tool["function"][
-                                        "parameters"
-                                    ]["properties"].items()
-                                },
-                                "required": tool["function"]["parameters"].get(
-                                    "required", []
-                                ),
-                            },
-                        )
-                        for tool in kwargs["tools"]
-                    ]
-                )
-            ]
+            function_declarations = []
+            for tool_spec in kwargs["tools"]:
+                func_name = tool_spec["function"]["name"]
+                func_desc = tool_spec["function"].get("description", "")
+                func_params = tool_spec["function"]["parameters"].copy()
+                func_params.pop("additionalProperties", None)
 
-        # Create the GenerativeModel
-        model = GenerativeModel(
-            model,
-            generation_config=GenerationConfig(temperature=temperature),
-            tools=tools,
-        )
+                function_declarations.append(
+                    types.FunctionDeclaration(
+                        name=func_name, description=func_desc, parameters=func_params
+                    )
+                )
+
+            tools = [types.Tool(function_declarations=function_declarations)]
+
+        config_kwargs = {
+            "temperature": temperature,
+        }
+
+        if tools:
+            config_kwargs["tools"] = tools
+
+        if system_instruction:
+            config_kwargs["system_instruction"] = system_instruction
+
+        # Enable thinking for Gemini 3 models.
+        # Gemini 3 requires thought_signatures for multi-turn tool calling.
+        # SDK v1.56+ uses thinkingLevel enum (MINIMAL, LOW, MEDIUM, HIGH).
+        # Must be enabled for ALL turns, not just when tools are in current call.
+        # Gemini 3 Pro only supports HIGH, Flash supports MEDIUM/LOW/MINIMAL.
+        if "gemini-3" in model or "gemini-2.5" in model:
+            thinking_level = (
+                types.ThinkingLevel.HIGH
+                if "pro" in model.lower()
+                else types.ThinkingLevel.MEDIUM
+            )
+            config_kwargs["thinking_config"] = types.ThinkingConfig(
+                thinkingLevel=thinking_level
+            )
+
+        config = types.GenerateContentConfig(**config_kwargs)
 
         if ENABLE_DEBUG_MESSAGES:
-            print("Dumping the message_history")
-            pprint.pprint(message_history)
+            print("\n=== Sending request to Google ===")
+            print(f"Config kwargs:")
+            pprint.pprint(config_kwargs)
+            print(f"Message history length: {len(message_history)}")
 
-        # Start chat and get response
-        chat = model.start_chat(history=message_history[:-1])
-        last_message = message_history[-1]
+        if len(message_history) == 1:
+            if ENABLE_DEBUG_MESSAGES:
+                print("Using generate_content (single message)")
+            response = self.client.models.generate_content(
+                model=model, contents=message_history[0].parts, config=config
+            )
+        else:
+            if ENABLE_DEBUG_MESSAGES:
+                print("Using chat.send_message (multi-turn)")
+            history = message_history[:-1]
+            last_message = message_history[-1]
 
-        # If the last message is a function response, send the Part object directly
-        # Otherwise, send just the text content
-        message_to_send = (
-            Content(role="function", parts=[last_message])
-            if isinstance(last_message, Part)
-            else last_message.parts[0].text
-        )
-        # response = chat.send_message(message_to_send)
-        response = chat.send_message(message_to_send)
+            chat = self.client.chats.create(model=model, config=config, history=history)
 
-        # Convert and return the response
+            response = chat.send_message(last_message.parts)
+
         return self.transformer.convert_response(response)
 
     @property

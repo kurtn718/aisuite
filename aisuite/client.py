@@ -351,7 +351,8 @@ class Completions:
                 )
 
             # Default behavior without tool execution
-            # Delegate the chat completion to the correct provider's implementation
+            if tools is not None:
+                kwargs["tools"] = tools
             response = provider.chat_completions_create(model_name, messages, **kwargs)
             return self._extract_thinking_content(response)
 

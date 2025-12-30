@@ -31,9 +31,12 @@ class TestGoogleMessageConverter(unittest.TestCase):
         converted_messages = self.converter.convert_request(messages)
 
         self.assertEqual(len(converted_messages), 1)
-        self.assertEqual(converted_messages[0].function_response.name, "get_weather")
+        self.assertEqual(converted_messages[0].role, "user")
         self.assertEqual(
-            converted_messages[0].function_response.response,
+            converted_messages[0].parts[0].function_response.name, "get_weather"
+        )
+        self.assertEqual(
+            converted_messages[0].parts[0].function_response.response,
             {"temperature": "15", "unit": "Celsius"},
         )
 
